@@ -1038,7 +1038,7 @@ function avatarUri(name){ return name ? avatars[(name||"").trim().toLowerCase()]
 function avatarEl(name, suit, cls){
   const uri=avatarUri(name); const s=SUITS[suit]||SUITS[0];
   if(uri) return `<span class="avt ${cls||""} clickavt" data-n="${esc(name)}" style="background-image:url('${uri}')" onclick="event.stopPropagation();showAvatar(this.dataset.n)"></span>`;
-  return `<span class="avt fallback ${cls||""}" style="color:${s.k==='red'?'var(--red)':'var(--brass-soft)'}">${s.c}</span>`;
+  return `<span class="avt fallback ${cls||""} clickavt" data-n="${esc(name)}" title="Add photo" style="color:${s.k==='red'?'var(--red)':'var(--brass-soft)'}" onclick="event.stopPropagation();pickAvatar(this.dataset.n)">${s.c}</span>`;
 }
 function showAvatar(name){
   const uri=avatarUri(name); if(!uri) return;
