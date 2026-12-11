@@ -135,6 +135,8 @@
   .gbtn .gg{font-family:"Fraunces",serif;font-weight:900;color:#4285F4;font-size:17px;line-height:1}
   .editbanner{background:rgba(201,154,59,.12);border:1px solid rgba(201,154,59,.4);color:#f3d089;border-radius:10px;padding:9px 12px;font-size:12.5px;margin-bottom:12px;text-align:center}
   .editbanner b{color:var(--brass-soft)}
+  .switchbanner{background:rgba(90,166,201,.14);border:1px solid rgba(90,166,201,.45);color:var(--text);border-radius:10px;padding:10px 13px;font-size:13px;margin-bottom:12px;text-align:center;line-height:1.5}
+  .switchbanner b{color:var(--brass-soft)}
   .result .resbanner{text-align:center;padding:14px 0 20px}
   .result .reslabel{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:rgba(var(--text-rgb),.5);margin-bottom:6px}
   .result .reswin{font-family:"Fraunces";font-weight:600;font-size:30px;color:var(--text);line-height:1.15}
@@ -719,6 +721,7 @@ let ROUNDS=rules.rounds;   // the configured rounds for NEW games (existing game
 
 let active=null, history=[], view="game", roster=[], leagueState={leagues:[],current:"all"};
 let liveState={on:false,id:null,code:null}, watching=null, liveChannel=null, hostChannel=null, liveViewers=0, _pushT=null;
+let cloudActive=null, _activePushT=null;
 let curPen={pen:{},events:[]}; // recomputed each game render, drives partial refresh
 
 /* Storage backend: use Claude's artifact storage when present (inside Claude),
@@ -841,6 +844,23 @@ async function loadCloud(){
       const missing=Object.keys(avatars).filter(k=>avatars[k] && !cloudNames.has(k));
       for(const k of missing){ try{ await sb.from("player_avatars").upsert({owner:user.id, name:k, image:avatars[k]}); }catch(e){} }
     } }catch(e){}
+  // in-progress game: resume an ongoing game started on another device
+  try{
+    const ag=await sb.from("active_games").select("data").eq("owner",user.id).maybeSingle();
+    if(ag && !ag.error){
+      const cg = ag.data && ag.data.data;
+      const valid = cg && Array.isArray(cg.players) && cg.players.length && cg.scores;
+      if(valid){
+        const sameAsLocal = active && active.startedAt && cg.startedAt && active.startedAt===cg.startedAt;
+        if(sameAsLocal){ if(filledCount(cg) > filledCount(active)){ active=cg; saveKey(K_ACTIVE); } cloudActive=null; }  // take the further-along copy
+        else if(!active){ active=cg; saveKey(K_ACTIVE); cloudActive=null; view="game"; setTab("game"); }  // adopt it here
+        else { cloudActive=cg; }   // a different game is in progress locally → offer to switch
+      } else {
+        cloudActive=null;
+        if(active && !active.editId) cloudSaveActive();   // local game not in cloud yet → push it up
+      }
+    }
+  }catch(e){}
   reportCloudProblem(problem);
   if(!problem) await syncPending();
   await computeImportable();
@@ -892,7 +912,13 @@ async function loadLocal(){   // when a user signs out, fall back to this device
   const ls=await loadKey(K_LEAGUES); leagueState = (ls&&ls.leagues)?ls:{leagues:[],current:"all"};
   savedPlayers=(await loadKey(K_PLAYERS))||[]; avatars=(await loadKey(K_AVATARS))||{};
   rules=Object.assign({},DEFAULT_RULES, await loadKey(K_RULES)||{}); ROUNDS=rules.rounds;
+  cloudActive=null;
   updateAccountBar(); render();
+}
+function filledCount(g){   // how many score/gin entries a game has — used to pick the further-along copy
+  if(!g||!g.scores) return 0; let n=0;
+  (g.players||[]).forEach(p=>{ (g.scores[p.id]||[]).forEach(v=>{ if(v!==null&&v!==undefined) n++; }); (g.gins&&g.gins[p.id]||[]).forEach(v=>{ if(v) n++; }); });
+  return n;
 }
 /* cloud writers (no-ops when signed out) */
 async function cloudSaveRules(){ if(!cloudOn())return; try{ await sb.from("rules").upsert({user_id:user.id,data:rules,updated_at:new Date().toISOString()}); }catch(e){console.warn(e);} }
@@ -1738,8 +1764,13 @@ let historyQuery="";
 let entryMode="grid", qeRound=0, lastResult=null;
 let gameOpts=null;
 function ensureGameOpts(){ if(!gameOpts) gameOpts={winOn:!!rules.winTargetOn, winTarget:rules.winTarget||1000}; return gameOpts; }
+function cloudSwitchBanner(){
+  if(!cloudActive || !Array.isArray(cloudActive.players)) return "";
+  const names=cloudActive.players.map(p=>esc(p.name)).join(", ");
+  return `<div class="switchbanner">📱 A game is in progress on your other device — <b>${names}</b>.<br><button class="rulelink" onclick="switchToCloudActive()">Resume it here</button> · <button class="rulelink" onclick="cloudActive=null;render()">Dismiss</button></div>`;
+}
 function setupHTML(){
-  return `<div class="panel">
+  return `${cloudSwitchBanner()}<div class="panel">
     <h2>Deal a new game</h2>
     <p class="sub">Name the players in seating order and tap a suit to change it. Each game runs ${rules.rounds} rounds; ${rules.winHigh?"highest":"lowest"} total wins.
       <span class="note">${rules.ginEnabled?`House rule: ${rules.ginStreak} gins in a row → the player seated before the gin-er loses ${rules.ginFirst}${rules.ginStack?`, then ${rules.ginStepSmall}, ${rules.ginStepSmall}, ${rules.ginStepBig}… stacking`:""}.`:"Gin penalty is off."} ${rules.milestoneEnabled?`Finish over ${rules.milestoneThreshold} and the player before you loses ${rules.milestonePenalty}.`:""} <button class="rulelink" id="rulesFromSetup">Edit rules</button></span></p>
@@ -1840,7 +1871,7 @@ function startGame(){
   const scores={},gins={}; players.forEach(p=>{scores[p.id]=Array(rounds).fill(null);gins[p.id]=Array(rounds).fill(false);});
   active={players,scores,gins,startedAt:Date.now(),rounds,leagueId: leagueState.current==="all" ? null : leagueState.current, seatLog:[{round:0, order:players.map(p=>p.id)}]};
   { active.winTargetOn=!!rules.winTargetOn; active.winTarget=rules.winTarget||1000; }
-  saveKey(K_ACTIVE); render();
+  saveKey(K_ACTIVE); cloudSaveActive(); render();
 }
 
 /* ---------- live game ---------- */
@@ -1952,7 +1983,27 @@ function openHostChannel(id){
   hostChannel.on("presence",{event:"sync"},()=>{ liveViewers=countViewers(hostChannel); setViewerBadge(); });
   hostChannel.subscribe(async status=>{ if(status==="SUBSCRIBED"){ try{ await hostChannel.track({role:"host"}); }catch(e){} } });
 }
-function saveActive(){ saveKey(K_ACTIVE); pushLive(); }
+function saveActive(){ saveKey(K_ACTIVE); pushLive(); cloudSaveActive(); }
+/* keep the in-progress game in the cloud so it appears on the user's other devices */
+function cloudSaveActive(){
+  if(!cloudOn() || !active || active.editId) return;   // don't sync while editing a past game
+  clearTimeout(_activePushT);
+  _activePushT=setTimeout(async()=>{
+    if(!cloudOn() || !active || active.editId) return;
+    try{ await sb.from("active_games").upsert({owner:user.id, data:active, updated_at:new Date().toISOString()}); }catch(e){}
+  }, 900);
+}
+async function cloudDeleteActive(){
+  clearTimeout(_activePushT); cloudActive=null;
+  if(!cloudOn()) return;
+  try{ await sb.from("active_games").delete().eq("owner",user.id); }catch(e){}
+}
+function switchToCloudActive(){
+  if(!cloudActive) return;
+  active=cloudActive; cloudActive=null; saveKey(K_ACTIVE);
+  entryMode="grid"; view="game"; setTab("game"); render();
+  resumeLive(); toast("Resumed your game from another device");
+}
 function pushLive(){
   if(!liveState.on||!cloudOn()) return;
   clearTimeout(_pushT);
@@ -2064,7 +2115,7 @@ function gameHTML(){
     }).join("")}</tr>`;
   }
   const played=roundsPlayed(), done=played>=active.rounds;
-  const modeSeg=`${active.editId?`<div class="editbanner">✎ Editing a saved game — tap <b>Finish</b> to keep changes, or <b>Discard</b> to revert.</div>`:""}<div class="seg entryseg"><button data-entry="grid" class="${entryMode==="grid"?"on":""}">Grid</button><button data-entry="quick" class="${entryMode==="quick"?"on":""}">⚡ Quick entry</button></div>`;
+  const modeSeg=`${cloudSwitchBanner()}${active.editId?`<div class="editbanner">✎ Editing a saved game — tap <b>Finish</b> to keep changes, or <b>Discard</b> to revert.</div>`:""}<div class="seg entryseg"><button data-entry="grid" class="${entryMode==="grid"?"on":""}">Grid</button><button data-entry="quick" class="${entryMode==="quick"?"on":""}">⚡ Quick entry</button></div>`;
   const tail=`<div class="bar">
       <button class="btn btn-primary${done?" ready":""}" id="finishBtn">Finish game</button>
       <button class="btn btn-ghost" id="cancelBtn">Discard</button>
@@ -2175,7 +2226,7 @@ function wireGame(){
   document.getElementById("cancelBtn").onclick=async()=>{
     const editing=active.editId, backup=active._editBackup;
     if(await askConfirm({title: editing?"Discard changes?":"Discard this game?", body: editing?"Your edits are dropped and the game returns to how it was.":"It won’t be saved or counted anywhere. This can’t be undone.", confirmText: editing?"Discard changes":"Discard", danger:true})){
-      await stopLive(true);
+      await stopLive(true); cloudDeleteActive();
       if(editing && backup){ history.push(backup); history.sort((a,b)=>(b.date||0)-(a.date||0)); saveNow(K_HIST); }
       active=null; delKey(K_ACTIVE); render();
     }
@@ -2327,7 +2378,7 @@ function doFinishGame(){
       cloudSaveGame(rec).then(res=>{ saveNow(K_HIST); toast(res&&res.ok?(editing?"Changes saved to your account":"Game saved to your account"):"Saved on this device — will sync later"); });
     }
   } else toast(editing?"Changes saved":"Game saved");
-  stopLive(true);
+  stopLive(true); cloudDeleteActive();
   active=null; delKey(K_ACTIVE);
   draft=[{name:"",suit:0},{name:"",suit:1},{name:"",suit:2},{name:"",suit:3}];
   lastResult=rec; view="result"; render();
